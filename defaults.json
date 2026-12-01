@@ -1,9 +1,9 @@
 {
   "_comment": "Fichier de paramètres par défaut. Modifiez ce fichier pour préconfigurer l'application.",
   "_comment2": "Les valeurs ici sont des DÉFAUTS. Si l'utilisateur change quelque chose via Paramètres, ça prend la priorité.",
-  "_comment3": "Pour réinitialiser les préférences, supprimez config.json (à côté de run_gui.bat).",
+  "_comment3": "Pour réinitialiser les préférences, supprimez config.json (à côté de run_gui.bat, non suivi par git).",
 
-  "_section_drives": "--- Lecteurs : les disques plus grands (en Go) ne sont jamais proposés. C: et D: sont toujours exclus ---",
+  "_section_drives": "--- Lecteurs : seuls les lecteurs de cartes SD / amovibles sont proposés, jamais au-delà de cette taille (en Go). C:, D:, disques durs/SSD et lecteurs réseau sont toujours exclus ---",
   "max_drive_size_gb": 1100,
 
   "_section_general": "--- Dossier source commun (racine contenant tous les packs) ---",

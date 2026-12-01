@@ -1,16 +1,44 @@
 import json
-from os.path import join, isfile, abspath, dirname
+import os
+import sys
+from os.path import join, isfile, abspath, dirname, expanduser
 
 _APP_ROOT = dirname(dirname(abspath(__file__)))
 
-# config.json : configuration partagée entre tous les utilisateurs (à côté de run_gui.bat)
-CONFIG_PATH = join(_APP_ROOT, 'config.json')
 
-# defaults.json : valeurs initiales si config.json n'existe pas encore
+def _portable_root():
+    """Dossier de l'application lancée depuis un checkout / une copie (run_gui.bat à côté du paquet),
+    s'il est accessible en écriture. None pour une installation pip/Nix (site-packages, store en lecture seule)."""
+    if isfile(join(_APP_ROOT, 'run_gui.bat')) or isfile(join(_APP_ROOT, 'pyproject.toml')):
+        if os.access(_APP_ROOT, os.W_OK):
+            return _APP_ROOT
+    return None
+
+
+def _user_data_dir():
+    if sys.platform == 'win32':
+        base = os.environ.get('APPDATA') or expanduser('~')
+    elif sys.platform == 'darwin':
+        base = expanduser('~/Library/Application Support')
+    else:
+        base = os.environ.get('XDG_CONFIG_HOME') or expanduser('~/.config')
+    return join(base, '3ds-hack-manager-isa')
+
+
+# Dossier des fichiers écrits par l'interface (config.json, profiles.json, freeze_report.txt) :
+# à côté de run_gui.bat (partagé entre tous les utilisateurs) ou, pour une installation pip/Nix,
+# dans le dossier de configuration de l'utilisateur.
+DATA_DIR = _portable_root() or _user_data_dir()
+
+# config.json : configuration écrite par l'interface (non suivie par git)
+CONFIG_PATH = join(DATA_DIR, 'config.json')
+
+# defaults.json : valeurs initiales si config.json n'existe pas encore (absent d'une installation
+# pip/Nix : les valeurs DEFAULTS ci-dessous sont alors utilisées)
 DEFAULTS_PATH = join(_APP_ROOT, 'defaults.json')
 
 # profiles.json : profils de configuration nommés (console enfant FR, adulte FR+EN, etc.)
-PROFILES_PATH = join(_APP_ROOT, 'profiles.json')
+PROFILES_PATH = join(DATA_DIR, 'profiles.json')
 
 _NDS_LANGUAGES = {
     'FR': 'Jeux NDS',
@@ -132,10 +160,18 @@ def load_config():
     return config
 
 
-def save_config(config):
-    data = {k: v for k, v in config.items() if not k.startswith('_')}
-    with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+def _write_json(path, data):
+    """Écriture atomique : un plantage pendant l'écriture ne laisse jamais un fichier tronqué.
+    Lève OSError si le dossier n'est pas accessible en écriture."""
+    os.makedirs(dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def save_config(config):
+    _write_json(CONFIG_PATH, {k: v for k, v in config.items() if not k.startswith('_')})
 
 
 def load_profiles():
@@ -152,5 +188,4 @@ def load_profiles():
 
 def save_profiles(profiles):
     """Enregistre les profils dans profiles.json."""
-    with open(PROFILES_PATH, 'w', encoding='utf-8') as f:
-        json.dump(profiles, f, indent=2, ensure_ascii=False)
+    _write_json(PROFILES_PATH, profiles)

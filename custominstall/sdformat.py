@@ -34,6 +34,20 @@ KEEP_ON_CLEAR = {'system volume information', '$recycle.bin'}
 ERROR_NOT_READY = 21                     # lecteur de cartes sans carte
 IOCTL_STORAGE_MEDIA_REMOVAL = 0x002D4804
 IOCTL_STORAGE_EJECT_MEDIA = 0x002D4808
+IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
+
+# Types de lecteurs (GetDriveTypeW). Seuls les lecteurs amovibles (lecteurs de cartes SD, clés USB)
+# sont proposés ; un disque « fixe » ne l'est que s'il est branché sur un bus SD/MMC (lecteur de
+# cartes intégré). Disques durs/SSD externes, disques internes, lecteurs réseau : jamais.
+DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_CDROM, DRIVE_RAMDISK = 2, 3, 4, 5, 6
+BUS_TYPE_SD, BUS_TYPE_MMC = 0x0C, 0x0D
+SD_BUS_TYPES = {BUS_TYPE_SD, BUS_TYPE_MMC}
+_EXCLUDED_TYPE_REASONS = {
+    DRIVE_FIXED: 'disque fixe (disque dur, SSD) : pas une carte SD',
+    DRIVE_REMOTE: 'lecteur réseau',
+    DRIVE_CDROM: 'lecteur CD/DVD',
+    DRIVE_RAMDISK: 'disque en mémoire',
+}
 
 _APP_ROOT = dirname(dirname(abspath(__file__)))
 
@@ -178,11 +192,46 @@ def _dos_device(letter):
     return buf.value
 
 
+def _drive_type(letter):
+    import ctypes as ct
+    return ct.windll.kernel32.GetDriveTypeW(letter + ':\\')
+
+
+def _bus_type(letter):
+    """Bus du disque qui porte le volume (BusType de STORAGE_DEVICE_DESCRIPTOR), None si inconnu.
+    Ouverture sans droit d'accès : fonctionne sans administrateur."""
+    import ctypes as ct
+    import ctypes.wintypes as wt
+    k32 = ct.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.restype = wt.HANDLE
+    k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+    k32.DeviceIoControl.argtypes = [wt.HANDLE, wt.DWORD, ct.c_void_p, wt.DWORD, ct.c_void_p, wt.DWORD,
+                                    ct.POINTER(wt.DWORD), ct.c_void_p]
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    handle = k32.CreateFileW(f'\\\\.\\{letter}:', 0, 0x3, None, 3, 0, None)
+    if handle in (None, ct.c_void_p(-1).value):
+        return None
+    try:
+        query = ct.create_string_buffer(12)       # StorageDeviceProperty, PropertyStandardQuery
+        out = ct.create_string_buffer(1024)
+        returned = wt.DWORD(0)
+        if not k32.DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, query, len(query),
+                                   out, len(out), ct.byref(returned), None) or returned.value < 32:
+            return None
+        return struct.unpack_from('<L', out.raw, 28)[0]
+    finally:
+        k32.CloseHandle(handle)
+
+
 def evaluate_drive(letter, vol, max_bytes, forbidden_devices=()):
-    """Construit un DriveInfo : seuls C:, D: (et leurs alias) et les disques au-delà de la limite sont exclus."""
+    """Construit un DriveInfo. Seuls les lecteurs amovibles (ou sur bus SD/MMC) sont autorisés ;
+    C:, D: (et leurs alias) et les disques au-delà de la limite de taille sont toujours exclus."""
     info = DriveInfo(letter=letter, label=vol.get('label', ''), fs=vol.get('fs', ''),
                      cluster=vol.get('cluster', 0), size=vol.get('size', 0))
     device = vol.get('device', '')
+    drive_type = vol.get('drive_type')
+    sd_reader = drive_type == DRIVE_REMOVABLE or (drive_type == DRIVE_FIXED
+                                                  and vol.get('bus_type') in SD_BUS_TYPES)
     if letter in FORBIDDEN_LETTERS:
         info.reason = 'C: et D: ne sont jamais proposés'
     elif device.startswith('\\??\\'):
@@ -190,6 +239,8 @@ def evaluate_drive(letter, vol, max_bytes, forbidden_devices=()):
         info.reason = f'lecteur virtuel vers {device[4:] or "un autre disque"}'
     elif device and device in forbidden_devices:
         info.reason = 'autre lettre de C: ou D:'
+    elif not sd_reader:
+        info.reason = _EXCLUDED_TYPE_REASONS.get(drive_type, 'type de lecteur inconnu')
     elif not info.size:
         info.reason = 'taille inconnue'
     elif info.size > max_bytes:
@@ -199,6 +250,29 @@ def evaluate_drive(letter, vol, max_bytes, forbidden_devices=()):
     return info
 
 
+def _drive_info(letter, max_bytes, forbidden_devices, include_unsafe, partitions):
+    """DriveInfo d'une lettre, None si pas de carte (ou lecteur non candidat et include_unsafe=False)."""
+    drive_type = _drive_type(letter)
+    if not include_unsafe and drive_type not in (DRIVE_REMOVABLE, DRIVE_FIXED):
+        return None  # réseau, CD... : inutile de les interroger (un lecteur réseau peut être lent)
+    vol = _volume_info(letter)
+    if vol is None:
+        return None
+    if vol['fs'] == 'RAW' and not vol['size']:
+        if not partitions:
+            partitions.update(_partition_map())
+        vol['size'] = int((partitions.get(letter) or {}).get('PartitionSize') or 0)
+    vol['device'] = _dos_device(letter)
+    vol['drive_type'] = drive_type
+    if drive_type == DRIVE_FIXED:
+        vol['bus_type'] = _bus_type(letter)
+    return evaluate_drive(letter, vol, max_bytes, forbidden_devices)
+
+
+def _forbidden_devices():
+    return {_dos_device(l) for l in FORBIDDEN_LETTERS} - {''}
+
+
 def list_drives(max_bytes, include_unsafe=False):
     """Liste les lecteurs contenant une carte ; par défaut uniquement ceux autorisés."""
     if not is_windows:
@@ -206,22 +280,14 @@ def list_drives(max_bytes, include_unsafe=False):
     import ctypes as ct
     bitmask = ct.windll.kernel32.GetLogicalDrives()
     letters = [chr(65 + i) for i in range(26) if bitmask & (1 << i)]
-    partitions = None
-    forbidden_devices = {_dos_device(l) for l in FORBIDDEN_LETTERS} - {''}
+    partitions = {}
+    forbidden_devices = _forbidden_devices()
     drives = []
     for letter in letters:
         if letter in ('A', 'B'):
             continue
-        vol = _volume_info(letter)
-        if vol is None:
-            continue
-        if vol['fs'] == 'RAW' and not vol['size']:
-            if partitions is None:
-                partitions = _partition_map()
-            vol['size'] = int((partitions.get(letter) or {}).get('PartitionSize') or 0)
-        vol['device'] = _dos_device(letter)
-        info = evaluate_drive(letter, vol, max_bytes, forbidden_devices)
-        if info.safe or include_unsafe:
+        info = _drive_info(letter, max_bytes, forbidden_devices, include_unsafe, partitions)
+        if info and (info.safe or include_unsafe):
             drives.append(info)
     return drives
 
@@ -229,14 +295,18 @@ def list_drives(max_bytes, include_unsafe=False):
 def get_safe_drive(letter, max_bytes):
     """DriveInfo si le lecteur est autorisé, sinon lève SDFormatError avec la raison."""
     letter = (letter or '').strip()[:1].upper()
-    if not letter:
+    if not letter or not 'A' <= letter <= 'Z':
         raise SDFormatError('Aucun lecteur sélectionné.')
-    for info in list_drives(max_bytes, include_unsafe=True):
-        if info.letter == letter:
-            if not info.safe:
-                raise SDFormatError(f'Le lecteur {letter}: est exclu ({info.reason}).')
-            return info
-    raise SDFormatError(f'Le lecteur {letter}: est introuvable ou ne contient pas de carte.')
+    info = None
+    if is_windows:
+        import ctypes as ct
+        if ct.windll.kernel32.GetLogicalDrives() & (1 << (ord(letter) - 65)):
+            info = _drive_info(letter, max_bytes, _forbidden_devices(), True, {})
+    if info is None:
+        raise SDFormatError(f'Le lecteur {letter}: est introuvable ou ne contient pas de carte.')
+    if not info.safe:
+        raise SDFormatError(f'Le lecteur {letter}: est exclu ({info.reason}).')
+    return info
 
 
 def check_sd_format(letter):
