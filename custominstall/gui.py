@@ -32,7 +32,7 @@ from pyctr.type.tmd import TitleMetadataError
 
 from . import __version__
 from .__main__ import CustomInstall, load_cifinish, InvalidCIFinishError, InstallStatus, save3ds_fuse_path
-from .config import load_config, save_config, load_profiles, save_profiles
+from .config import load_config, save_config, load_profiles, save_profiles, DATA_DIR
 from .ndscopy import NDSCopier
 from . import sdformat
 
@@ -133,7 +133,17 @@ def _start_ui_pump(widget):
     top.after(20, pump)
 
 
-FREEZE_REPORT_PATH = join(dirname(dirname(abspath(__file__))), 'freeze_report.txt')
+FREEZE_REPORT_PATH = join(DATA_DIR, 'freeze_report.txt')
+
+
+def _save_or_warn(parent, save, data):
+    """Enregistre via save(data) ; en cas d'échec (dossier en lecture seule...) affiche l'erreur."""
+    try:
+        save(data)
+        return True
+    except OSError as e:
+        mb.showerror('Enregistrement', f'Impossible d’enregistrer les paramètres :\n{e}', parent=parent)
+        return False
 
 
 def _start_freeze_watchdog(window, threshold=8.0):
@@ -150,6 +160,8 @@ def _start_freeze_watchdog(window, threshold=8.0):
         reported = False
         while True:
             time.sleep(1)
+            if getattr(window, '_closing', False):
+                return  # fenêtre fermée : des copies peuvent encore finir, ce n'est pas un gel
             gap = time.monotonic() - beat[0]
             if gap >= threshold and not reported:
                 reported = True
@@ -189,7 +201,8 @@ def _drive_to_path(value):
 
 
 def _sd_drive_combo_values(config):
-    """[_DRIVE_NONE] + lecteurs proposés : tous sauf C:, D: et ceux au-delà de la limite de taille."""
+    """[_DRIVE_NONE] + lecteurs proposés : lecteurs de cartes SD / amovibles uniquement, jamais C:, D:
+    ni ceux au-delà de la limite de taille."""
     max_bytes = sdformat.max_bytes_from_config(config)
     return [_DRIVE_NONE] + [d.display() for d in sdformat.list_drives(max_bytes)]
 
@@ -467,6 +480,7 @@ class CustomInstallGUI(ttk.Frame):
 
         self.readers = {}
         self._installing_root = None
+        self._nds_cancelled = [False]
         _start_ui_pump(self)
 
         _BUSY_PROVIDERS.append(lambda: self._installing_root)
@@ -1053,7 +1067,7 @@ class CustomInstallGUI(ttk.Frame):
         # --- Copie ---
         self.log(f'Copie NDS ({language}) – {" + ".join(packs_to_copy)}...')
         ui_call(lambda: self.progressbar.config(maximum=100, value=0))
-        cancelled = [False]
+        cancelled = self._nds_cancelled  # mis à True si la fenêtre est fermée pendant la copie
 
         def on_progress(copied, total, speed, filename):
             # Appelé depuis le thread de copie → after() obligatoire
@@ -1226,8 +1240,17 @@ class CustomInstallGUI(ttk.Frame):
                                         "Either title.db doesn't exist, or save3ds_fuse couldn't be run.")
                         self.open_console()
                 ui_call(_show_result)
-                if result and copy_nds:
-                    self._run_nds_copy(sd_root, nds_cia_size, nds_language)
+                if copy_nds:
+                    if result and result.get('installed'):
+                        try:
+                            self._run_nds_copy(sd_root, nds_cia_size, nds_language)
+                        except Exception as e:
+                            # L'installation CIA a réussi : ne pas la signaler comme échouée
+                            self.log(f'Erreur NDS : {type(e).__name__}: {e}')
+                            ui_call(lambda m=f'{type(e).__name__}: {e}': self.show_error(
+                                f'Les CIA sont installés, mais la copie NDS a échoué :\n{m}'))
+                    else:
+                        self.log('Copie NDS ignorée : aucun CIA installé.')
             except:
                 exc = sys.exc_info()
                 ui_call(lambda e=exc: installer.event.on_error(e))
@@ -1240,6 +1263,7 @@ class CustomInstallGUI(ttk.Frame):
                 ui_call(_end)
 
         self._installing_root = sd_root
+        self._nds_cancelled = [False]
         # Pas daemon : fermer la fenêtre ne doit pas couper une installation en cours d'écriture sur la SD
         Thread(target=install, name='installation-cia').start()
 
@@ -1508,7 +1532,8 @@ class NDSCopyFrame(ttk.Frame):
                 self._cancel_btn.config(state=tk.DISABLED),
             ))
 
-        Thread(target=do_copy, daemon=True).start()
+        # Pas daemon : fermer la fenêtre annule proprement (fin du fichier en cours) au lieu de tronquer un fichier
+        Thread(target=do_copy, name="copie-nds").start()
 
     def _cancel(self):
         self._cancelled[0] = True
@@ -1539,7 +1564,8 @@ class CustomPackFrame(ttk.Frame):
         _dc2 = ttk.Frame(dest_frame)
         _dc2.grid(row=0, column=1, sticky=tk.W, padx=(0, 8), pady=5)
 
-        # C:, D: et les disques au-delà de la limite de taille (Paramètres) ne sont pas proposés
+        # Seuls les lecteurs de cartes SD / amovibles sont proposés (jamais C:, D:, disques fixes,
+        # lecteurs réseau, ni les disques au-delà de la limite de taille des Paramètres)
         self._drive_combo = ttk.Combobox(_dc2, values=[_DRIVE_NONE], state='readonly', width=40)
         self._drive_combo.current(0)  # (Aucun) par défaut
         self._drive_combo.grid(row=0, column=0, padx=(0, 3))
@@ -1653,7 +1679,8 @@ class CustomPackFrame(ttk.Frame):
             {'path': pv.get().strip(), 'enabled': bool(ev.get()), 'name': nv.get().strip()}
             for ev, nv, pv in self._pack_entries
         ]
-        save_config(self.config)
+        if not _save_or_warn(self, save_config, self.config):
+            return
         self._save_status.config(text='Enregistré.')
         self.after(2000, lambda: self._save_status.config(text=''))
 
@@ -1800,7 +1827,7 @@ class CustomPackFrame(ttk.Frame):
 
         cancelled = self._cancelled
         if not is_windows:
-            Thread(target=lambda: self._run_copy(sources, target_path, cancelled), daemon=True).start()
+            Thread(target=lambda: self._run_copy(sources, target_path, cancelled), name="copie-packs").start()
             return
 
         def check():
@@ -1887,13 +1914,16 @@ class CustomPackFrame(ttk.Frame):
             except (sdformat.SDFormatError, OSError) as e:
                 ui_call(lambda m=str(e): self._abort(m, error=True))
                 return
+            except Exception as e:  # sinon le thread meurt et l'onglet reste bloqué (boutons grisés)
+                ui_call(lambda m=f'{type(e).__name__} : {e}': self._abort(m, error=True))
+                return
             if cancelled[0]:
                 ui_call(lambda: self._abort('Copie annulée.'))
                 return
             ui_call(lambda: self._progress_label.config(text='Calcul de la taille...'))
             self._run_copy(sources, info.root, cancelled)
 
-        Thread(target=work, daemon=True).start()
+        Thread(target=work, name="copie-packs").start()  # pas daemon (voir NDSCopyFrame)
 
     def _cancel(self):
         self._cancelled[0] = True
@@ -1974,7 +2004,9 @@ class SDFormatFrame(ttk.Frame):
     def _update_note(self):
         limit = sdformat.format_limit(sdformat.max_bytes_from_config(self.config))
         self._note.config(text='Format : FAT32 (y compris « Large FAT32 » au-delà de 32 Go), clusters de 32 Ko. '
-                               f'C: et D: ne sont jamais proposés, ni les disques de plus de {limit} '
+                               'Seuls les lecteurs de cartes SD et les lecteurs amovibles sont proposés : '
+                               'jamais C:, D:, les disques durs/SSD (internes ou externes), les lecteurs réseau, '
+                               f'ni les disques de plus de {limit} '
                                '(limite réglable dans Paramètres). '
                                'Windows demandera les droits administrateur.')
 
@@ -2203,7 +2235,8 @@ class SettingsFrame(ttk.Frame):
         ttk.Label(drv_sec, text='Go').grid(row=0, column=2, sticky=tk.W, padx=(4, 10), pady=(8, 3))
         ttk.Label(drv_sec, foreground='grey',
                   text='Les disques plus grands ne sont proposés dans aucun onglet (1100 Go = 1,1 To). '
-                       'C: et D: ne sont jamais proposés.').grid(
+                       'Seuls les lecteurs de cartes SD / amovibles sont proposés ; '
+                       'C:, D:, disques durs/SSD et lecteurs réseau jamais.').grid(
             row=1, column=0, columnspan=3, sticky=tk.W, padx=10, pady=(0, 8))
 
         # ---- Section Dossiers source ----
@@ -2391,7 +2424,8 @@ class SettingsFrame(ttk.Frame):
             data['cia_packs'][size] = {variant: var.get().strip()
                                        for variant, var in variants.items()}
         self._profiles[name] = data
-        save_profiles(self._profiles)
+        if not _save_or_warn(self, save_profiles, self._profiles):
+            return
         self._refresh_profile_combo(select=name)
         self._status.config(text=f'Profil "{name}" enregistré.')
         self.after(3000, lambda: self._status.config(text=''))
@@ -2404,7 +2438,8 @@ class SettingsFrame(ttk.Frame):
         if not mb.askyesno('Supprimer le profil', f'Supprimer le profil "{name}" ?', parent=self):
             return
         del self._profiles[name]
-        save_profiles(self._profiles)
+        if not _save_or_warn(self, save_profiles, self._profiles):
+            return
         self._refresh_profile_combo()
         self._status.config(text=f'Profil "{name}" supprimé.')
         self.after(3000, lambda: self._status.config(text=''))
@@ -2435,7 +2470,8 @@ class SettingsFrame(ttk.Frame):
                 self.config['cia_packs'][size] = {}
             for variant, var in variants.items():
                 self.config['cia_packs'][size][variant] = var.get().strip()
-        save_config(self.config)
+        if not _save_or_warn(self, save_config, self.config):
+            return
         self._status.config(text='Enregistré.')
         self.after(3000, lambda: self._status.config(text=''))
         if limit_changed:
@@ -2475,6 +2511,26 @@ def main():
     settings_tab = SettingsFrame(notebook, config)
     notebook.add(settings_tab, text='Paramètres')
 
+    def on_close():
+        busy = _busy_letters()
+        if busy:
+            drives = ', '.join(f'{l}:' for l in sorted(busy))
+            if not mb.askyesno(
+                    'Opération en cours',
+                    f'Une copie, une installation ou un formatage est en cours sur {drives}.\n\n'
+                    'Quitter quand même ?\n\n'
+                    'Les copies s’arrêtent proprement après le fichier en cours. Une installation CIA '
+                    'ou un formatage déjà lancé se termine en arrière-plan.',
+                    icon=mb.WARNING, default=mb.NO, parent=window):
+                return
+            # Les threads de copie ne sont pas daemon : ils voient l'annulation et s'arrêtent
+            # entre deux fichiers au lieu d'être tués au milieu d'une écriture sur la SD.
+            for flags in (nds_tab._cancelled, custom_tab._cancelled, install_tab._nds_cancelled):
+                flags[0] = True
+        window._closing = True
+        window.destroy()
+
+    window.protocol('WM_DELETE_WINDOW', on_close)
     window.mainloop()
 
 
